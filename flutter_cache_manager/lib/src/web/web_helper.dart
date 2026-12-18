@@ -139,11 +139,17 @@ class WebHelper {
       newCacheObject = newCacheObject.copyWith(length: savedBytes);
     }
 
-    _store.putFile(newCacheObject).then((_) {
+    try {
+      await _store.putFile(newCacheObject);
       if (newCacheObject.relativePath != oldCacheObject.relativePath) {
-        _removeOldFile(oldCacheObject.relativePath);
+        unawaited(_removeOldFile(oldCacheObject.relativePath));
       }
-    });
+    } on Object catch (e) {
+      cacheLogger.log(
+          'CacheManager: Failed to persist cache metadata for '
+          '${newCacheObject.key}: $e',
+          CacheManagerLogLevel.warning);
+    }
 
     final file = await _store.fileSystem.createFile(
       newCacheObject.relativePath,

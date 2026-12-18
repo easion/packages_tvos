@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:file/file.dart';
@@ -7,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 
 const supportedFileNames = ['jpg', 'jpeg', 'png', 'tga', 'cur', 'ico'];
+
 mixin ImageCacheManager on BaseCacheManager {
   /// Returns a resized image file to fit within maxHeight and maxWidth. It
   /// tries to keep the aspect ratio. It stores the resized image by adding
@@ -31,7 +33,7 @@ mixin ImageCacheManager on BaseCacheManager {
       return;
     }
     key ??= url;
-	
+
     var resizedKey = 'resized';
     if (maxWidth != null) resizedKey += '_w$maxWidth';
     if (maxHeight != null) resizedKey += '_h$maxHeight';
@@ -46,9 +48,27 @@ mixin ImageCacheManager on BaseCacheManager {
       withProgress = false;
     }
 
-    var runningResize = _runningResizes[resizedKey];
-    if (runningResize == null) {
-      runningResize = _fetchedResizedFile(
+    // Use a shared Future instead of a broadcast Stream so concurrent callers
+    // never miss already-emitted FileInfo events and cancelled/failed callers
+    // never strand a dead stream inside the map.
+    final running = _runningResizes[resizedKey];
+    if (running != null) {
+      final result = await running;
+      if (result != null) {
+        yield result;
+        return;
+      }
+      // First caller cancelled before emitting FileInfo; fall through and fetch
+      // cleanly instead of completing with zero frames.
+    }
+
+    final completer = Completer<FileInfo?>();
+    // Prevent unhandled zone errors when no concurrent waiter is attached.
+    completer.future.ignore();
+    _runningResizes[resizedKey] = completer.future;
+    FileInfo? lastFileInfo;
+    try {
+      await for (final response in _fetchedResizedFile(
         url,
         key,
         resizedKey,
@@ -56,14 +76,33 @@ mixin ImageCacheManager on BaseCacheManager {
         withProgress,
         maxWidth: maxWidth,
         maxHeight: maxHeight,
-      ).asBroadcastStream();
-      _runningResizes[resizedKey] = runningResize;
+      )) {
+        if (response is FileInfo) {
+          lastFileInfo = response;
+        }
+        yield response;
+      }
+      if (!completer.isCompleted) {
+        completer.complete(lastFileInfo);
+      }
+    } catch (error, stackTrace) {
+      if (!completer.isCompleted) {
+        completer.completeError(error, stackTrace);
+      }
+      rethrow;
+    } finally {
+      if (!completer.isCompleted) {
+        // Caller cancelled stream early (e.g. scrolled out of view): resolve
+        // with whatever FileInfo we already had (or null) and always clean up.
+        completer.complete(lastFileInfo);
+      }
+      if (identical(_runningResizes[resizedKey], completer.future)) {
+        _runningResizes.remove(resizedKey);
+      }
     }
-    yield* runningResize;
-    _runningResizes.remove(resizedKey);
   }
 
-  final Map<String, Stream<FileResponse>> _runningResizes = {};
+  final Map<String, Future<FileInfo?>> _runningResizes = {};
 
   Future<FileInfo> _resizeImageFile(
     FileInfo originalFile,
@@ -72,35 +111,53 @@ mixin ImageCacheManager on BaseCacheManager {
     int? maxHeight,
   ) async {
     final originalFileName = originalFile.file.path;
-    final fileExtension = originalFileName.split('.').last;
+    final fileExtension = originalFileName.split('.').last.toLowerCase();
     if (!supportedFileNames.contains(fileExtension)) {
       return originalFile;
     }
 
-    final image = await _decodeImage(originalFile.file);
-
-    final shouldResize = maxWidth != null
-        ? image.width > maxWidth
-        : false || maxHeight != null
-            ? image.height > maxHeight
-            : false;
-    if (!shouldResize) return originalFile;
-    if (maxWidth != null && maxHeight != null) {
-      final resizeFactorWidth = image.width / maxWidth;
-      final resizeFactorHeight = image.height / maxHeight;
-      final resizeFactor = max(resizeFactorHeight, resizeFactorWidth);
-
-      maxWidth = (image.width / resizeFactor).round();
-      maxHeight = (image.height / resizeFactor).round();
+    final bytes = await originalFile.file.readAsBytes();
+    final ui.Image image = await _decodeImageBytes(bytes);
+    final int imageWidth;
+    final int imageHeight;
+    try {
+      imageWidth = image.width;
+      imageHeight = image.height;
+    } finally {
+      image.dispose();
     }
 
-    final resized = await _decodeImage(originalFile.file,
-        width: maxWidth, height: maxHeight);
-    final resizedFile =
-        (await resized.toByteData(format: ui.ImageByteFormat.png))!
-            .buffer
-            .asUint8List();
-    final maxAge = originalFile.validTill.difference(DateTime.now());
+    final shouldResize = (maxWidth != null && imageWidth > maxWidth) ||
+        (maxHeight != null && imageHeight > maxHeight);
+    if (!shouldResize) return originalFile;
+
+    int? targetWidth = maxWidth;
+    int? targetHeight = maxHeight;
+    if (targetWidth != null && targetHeight != null) {
+      final resizeFactorWidth = imageWidth / targetWidth;
+      final resizeFactorHeight = imageHeight / targetHeight;
+      final resizeFactor = max(resizeFactorHeight, resizeFactorWidth);
+
+      targetWidth = max(1, (imageWidth / resizeFactor).round());
+      targetHeight = max(1, (imageHeight / resizeFactor).round());
+    }
+
+    final resized = await _decodeImageBytes(
+      bytes,
+      width: targetWidth,
+      height: targetHeight,
+    );
+    final Uint8List resizedFile;
+    try {
+      final byteData = await resized.toByteData(format: ui.ImageByteFormat.png);
+      if (byteData == null) return originalFile;
+      resizedFile = byteData.buffer.asUint8List();
+    } finally {
+      resized.dispose();
+    }
+
+    final rawAge = originalFile.validTill.difference(DateTime.now());
+    final maxAge = rawAge.isNegative ? const Duration(days: 30) : rawAge;
 
     final file = await putFile(
       originalFile.originalUrl,
@@ -148,20 +205,23 @@ mixin ImageCacheManager on BaseCacheManager {
   }
 }
 
-Future<ui.Image> _decodeImage(File file,
-    {int? width, int? height, bool allowUpscaling = false}) {
-  final shouldResize = width != null || height != null;
-  final fileImage = FileImage(file);
-  final image = shouldResize
-      ? ResizeImage(fileImage,
-          width: width, height: height, allowUpscaling: allowUpscaling)
-      : fileImage as ImageProvider;
-  final completer = Completer<ui.Image>();
-  image
-      .resolve(ImageConfiguration.empty)
-      .addListener(ImageStreamListener((info, _) {
-    completer.complete(info.image);
-    image.evict();
-  }));
-  return completer.future;
+/// Decodes image bytes directly via [ui.instantiateImageCodec] without touching
+/// Flutter's global [ImageCache], disposing the codec immediately and surfacing
+/// decode errors cleanly so callers never hang or leak native image memory.
+Future<ui.Image> _decodeImageBytes(
+  Uint8List bytes, {
+  int? width,
+  int? height,
+}) async {
+  final codec = await ui.instantiateImageCodec(
+    bytes,
+    targetWidth: width,
+    targetHeight: height,
+  );
+  try {
+    final frame = await codec.getNextFrame();
+    return frame.image;
+  } finally {
+    codec.dispose();
+  }
 }

@@ -101,6 +101,7 @@ class CacheObjectProvider extends CacheInfoRepository
     final id = await db!.insert(
       _tableCacheObject,
       cacheObject.toMap(setTouchedToNow: setTouchedToNow),
+      conflictAlgorithm: ConflictAlgorithm.replace,
     );
     return cacheObject.copyWith(id: id);
   }
