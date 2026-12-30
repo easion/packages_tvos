@@ -1,18 +1,21 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:clock/clock.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
-import 'dart:io' as io;
 
 ///Flutter Cache Manager
 ///Copyright (c) 2019 Rene Floor
 ///Released under MIT License.
 
 class CacheStore {
-  Duration cleanupRunMinInterval = const Duration(seconds: 10);
+  Duration cleanupRunMinInterval = const Duration(seconds: 60);
+  Duration touchUpdateMinAge = const Duration(hours: 6);
+  Duration touchFlushDelay = const Duration(seconds: 2);
 
   final _futureCache = <String, Future<CacheObject?>>{};
   final _memCache = <String, CacheObject>{};
+  final _pendingTouches = <String, CacheObject>{};
 
   FileSystem fileSystem;
 
@@ -27,6 +30,8 @@ class CacheStore {
 
   DateTime lastCleanupRun = DateTime.now();
   Timer? _scheduledCleanup;
+  Timer? _touchFlushTimer;
+  bool _disposed = false;
 
   CacheStore(Config config)
       : _config = config,
@@ -52,6 +57,7 @@ class CacheStore {
   }
 
   Future<void> putFile(CacheObject cacheObject) async {
+    _pendingTouches.remove(cacheObject.key);
     _memCache[cacheObject.key] = cacheObject;
     final dynamic out = await _updateCacheDataInDatabase(cacheObject);
 
@@ -111,20 +117,52 @@ class CacheStore {
   Future<CacheObject?> _getCacheDataFromDatabase(String key) async {
     final provider = await _cacheInfoRepository;
     final data = await provider.get(key);
-    if (await _fileExists(data)) {
-      _updateCacheDataInDatabase(data!);
+    if (data != null && await _fileExists(data)) {
+      _scheduleTouchUpdate(data);
     }
     _scheduleCleanup();
     return data;
   }
 
+  void _scheduleTouchUpdate(CacheObject cacheObject) {
+    if (_disposed) return;
+    final touched = cacheObject.touched;
+    if (touched != null &&
+        clock.now().difference(touched) < touchUpdateMinAge) {
+      return;
+    }
+    _pendingTouches[cacheObject.key] = cacheObject;
+    _touchFlushTimer ??= Timer(touchFlushDelay, () {
+      unawaited(_flushPendingTouches());
+    });
+  }
+
+  Future<void> _flushPendingTouches() async {
+    _touchFlushTimer = null;
+    if (_disposed || _pendingTouches.isEmpty) {
+      _pendingTouches.clear();
+      return;
+    }
+    final batch = _pendingTouches.values.toList(growable: false);
+    _pendingTouches.clear();
+    try {
+      final provider = await _cacheInfoRepository;
+      if (_disposed) return;
+      await provider.touchAll(batch);
+    } catch (_) {
+      // Ignore errors from deferred touch flushes (e.g. store closed during flush).
+    }
+  }
+
   void _scheduleCleanup() {
-    if (_scheduledCleanup != null) {
+    if (_disposed || _scheduledCleanup != null) {
       return;
     }
     _scheduledCleanup = Timer(cleanupRunMinInterval, () {
       _scheduledCleanup = null;
-      _cleanupCache();
+      if (!_disposed) {
+        unawaited(_cleanupCache());
+      }
     });
   }
 
@@ -134,23 +172,32 @@ class CacheStore {
   }
 
   Future<void> _cleanupCache() async {
-    final toRemove = <int>[];
-    final provider = await _cacheInfoRepository;
+    if (_disposed) return;
+    try {
+      final toRemove = <int>[];
+      final provider = await _cacheInfoRepository;
+      if (_disposed) return;
 
-    final overCapacity = await provider.getObjectsOverCapacity(_capacity);
-    for (final cacheObject in overCapacity) {
-      _removeCachedFile(cacheObject, toRemove);
+      final overCapacity = await provider.getObjectsOverCapacity(_capacity);
+      for (final cacheObject in overCapacity) {
+        await _removeCachedFile(cacheObject, toRemove);
+      }
+
+      final oldObjects = await provider.getOldObjects(_maxAge);
+      for (final cacheObject in oldObjects) {
+        await _removeCachedFile(cacheObject, toRemove);
+      }
+
+      if (!_disposed && toRemove.isNotEmpty) {
+        await provider.deleteAll(toRemove);
+      }
+    } catch (_) {
+      // Ignore cleanup errors if the store was closed or disk access failed.
     }
-
-    final oldObjects = await provider.getOldObjects(_maxAge);
-    for (final cacheObject in oldObjects) {
-      _removeCachedFile(cacheObject, toRemove);
-    }
-
-    await provider.deleteAll(toRemove);
   }
 
   Future<void> emptyCache() async {
+    _pendingTouches.clear();
     final provider = await _cacheInfoRepository;
     final toRemove = <int>[];
     final allObjects = await provider.getAllObjects();
@@ -159,7 +206,9 @@ class CacheStore {
       futures.add(_removeCachedFile(cacheObject, toRemove));
     }
     await Future.wait(futures);
-    await provider.deleteAll(toRemove);
+    if (toRemove.isNotEmpty) {
+      await provider.deleteAll(toRemove);
+    }
   }
 
   void emptyMemoryCache() {
@@ -170,23 +219,26 @@ class CacheStore {
     final provider = await _cacheInfoRepository;
     final toRemove = <int>[];
     await _removeCachedFile(cacheObject, toRemove);
-    await provider.deleteAll(toRemove);
+    if (toRemove.isNotEmpty) {
+      await provider.deleteAll(toRemove);
+    }
   }
 
   Future<void> _removeCachedFile(
       CacheObject cacheObject, List<int> toRemove) async {
-    if (toRemove.contains(cacheObject.id)) return;
+    if (cacheObject.id == null || toRemove.contains(cacheObject.id)) return;
 
     toRemove.add(cacheObject.id!);
+    _pendingTouches.remove(cacheObject.key);
     if (_memCache.containsKey(cacheObject.key)) {
       _memCache.remove(cacheObject.key);
     }
     if (_futureCache.containsKey(cacheObject.key)) {
       await _futureCache.remove(cacheObject.key);
     }
-    final file = io.File(cacheObject.relativePath);
+    final file = await fileSystem.createFile(cacheObject.relativePath);
 
-    if (file.existsSync()) {
+    if (await file.exists()) {
       try {
         await file.delete();
         // ignore: unused_catch_clause
@@ -201,6 +253,12 @@ class CacheStore {
   }
 
   Future<void> dispose() async {
+    _disposed = true;
+    _touchFlushTimer?.cancel();
+    _touchFlushTimer = null;
+    _pendingTouches.clear();
+    _scheduledCleanup?.cancel();
+    _scheduledCleanup = null;
     final provider = await _cacheInfoRepository;
     await provider.close();
   }

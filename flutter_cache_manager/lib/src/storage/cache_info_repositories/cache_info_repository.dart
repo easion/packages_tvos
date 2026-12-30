@@ -30,6 +30,13 @@ abstract class CacheInfoRepository {
   /// Updates an existing [cacheObject]
   Future<int> update(CacheObject cacheObject, {bool setTouchedToNow = true});
 
+  /// Batch-updates the touched timestamp for existing [cacheObjects].
+  Future<void> touchAll(Iterable<CacheObject> cacheObjects) async {
+    for (final cacheObject in cacheObjects) {
+      await updateOrInsert(cacheObject);
+    }
+  }
+
   /// Gets the list of all objects in the cache
   Future<List<CacheObject>> getAllObjects();
 

@@ -64,6 +64,11 @@ class NonStoringObjectProvider implements CacheInfoRepository {
   }
 
   @override
+  Future<void> touchAll(Iterable<CacheObject> cacheObjects) {
+    return Future.value();
+  }
+
+  @override
   Future<void> deleteDataFile() async {
     return;
   }
